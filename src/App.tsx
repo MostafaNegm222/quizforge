@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import { DeckView } from './components/DeckView';
 import { QuestionCard } from './components/QuestionCard';
 import { Settings } from './components/Settings';
 import { generateQuestions } from './lib/api';
@@ -8,8 +9,10 @@ import type { ProviderSettings } from './lib/config';
 import { DEMO_TOPIC } from './lib/providers/demo';
 import { testEndpoint } from './lib/providers/openai';
 import { normalizeTopic } from './lib/prompt';
-import { exportMarkdown, loadSets, newId, removeSet, upsertSet } from './lib/store';
-import type { Difficulty, Question, QuestionSet } from './lib/types';
+import { dueQuestions, formatDue, nextDueAt, progressFor, reviewCard } from './lib/srs';
+import type { Grade } from './lib/srs';
+import { exportMarkdown, loadSets, newId, removeSet, saveSets, upsertSet } from './lib/store';
+import type { CardProgress, Difficulty, Question, QuestionSet } from './lib/types';
 
 const DIFFICULTIES: Difficulty[] = ['easy', 'medium', 'hard'];
 const COUNTS = [3, 5, 8, 10];
@@ -28,6 +31,13 @@ function slug(value: string) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'questions';
 }
 
+function dueLabel(set: QuestionSet): string {
+  const due = dueQuestions(set.questions, set.progress ?? {}).length;
+  const next = nextDueAt(set.questions, set.progress ?? {});
+  if (due > 0) return `${due} due now`;
+  return `all scheduled · next ${formatDue(next)}`;
+}
+
 export default function App() {
   const [settings, setSettings] = useState<ProviderSettings>(() => loadSettings());
   const [topic, setTopic] = useState('');
@@ -36,6 +46,7 @@ export default function App() {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [sets, setSets] = useState<QuestionSet[]>([]);
   const [activeSetId, setActiveSetId] = useState<string | null>(null);
+  const [studying, setStudying] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testMessage, setTestMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
@@ -105,18 +116,26 @@ export default function App() {
     }
   };
 
-  const save = () => {
-    if (questions.length === 0) return;
+  const saveSet = (): QuestionSet | null => {
+    if (questions.length === 0) return null;
     const set: QuestionSet = {
       id: newId(),
       topic: normalizeTopic(topic),
       difficulty,
       createdAt: new Date().toISOString(),
       questions,
+      progress: {},
     };
-    setSets(upsertSet(sets, set));
+    const next = upsertSet(sets, set);
+    setSets(next);
     setActiveSetId(set.id);
     setNote(`Saved "${set.topic}" in this browser.`);
+    return set;
+  };
+
+  const studyQuestions = () => {
+    const set = saveSet();
+    if (set) setStudying(set.id);
   };
 
   const open = (set: QuestionSet) => {
@@ -129,15 +148,46 @@ export default function App() {
   };
 
   const drop = (id: string) => {
-    setSets(removeSet(sets, id));
+    const next = removeSet(sets, id);
+    setSets(next);
     if (activeSetId === id) setActiveSetId(null);
+    if (studying === id) setStudying(null);
   };
+
+  const gradeCard = (setId: string, questionId: string, grade: Grade) => {
+    const next = sets.map((set) => {
+      if (set.id !== setId) return set;
+      const progress: Record<string, CardProgress> = { ...(set.progress ?? {}) };
+      progress[questionId] = reviewCard(progressFor(progress, questionId), grade);
+      return { ...set, progress };
+    });
+    setSets(next);
+    saveSets(next);
+  };
+
+  const studyingSet = studying ? sets.find((set) => set.id === studying) : undefined;
+
+  if (studyingSet) {
+    return (
+      <div className="page">
+        <DeckView
+          key={studyingSet.id}
+          set={studyingSet}
+          onGrade={(questionId, grade) => gradeCard(studyingSet.id, questionId, grade)}
+          onExit={() => setStudying(null)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="page">
       <header className="masthead">
         <h1>QuizForge</h1>
-        <p>Turn a topic into practice questions with answers, then keep and export the sets worth reusing.</p>
+        <p>
+          Turn a topic into a deck, then study it: flip a card for the answer, drag it right if you knew it and left if
+          you did not. The deck decides when each card comes back.
+        </p>
       </header>
 
       <main className="layout">
@@ -169,7 +219,7 @@ export default function App() {
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="count">Questions</label>
+                  <label htmlFor="count">Cards</label>
                   <select id="count" value={count} onChange={(event) => setCount(Number(event.target.value))}>
                     {COUNTS.map((value) => (
                       <option key={value} value={value}>
@@ -181,13 +231,13 @@ export default function App() {
               </div>
 
               <button className="primary" type="submit" disabled={loading}>
-                {loading ? 'Asking…' : 'Generate questions'}
+                {loading ? 'Asking…' : 'Generate deck'}
               </button>
             </form>
 
             {settings.provider === 'demo' && (
               <p className="muted">
-                Demo mode returns the same sample set about {DEMO_TOPIC}. Choose “Your endpoint” to ask a real model.
+                Demo mode builds the same sample deck about {DEMO_TOPIC}. Choose “Your endpoint” to ask a real model.
               </p>
             )}
             {error && (
@@ -201,11 +251,14 @@ export default function App() {
               <div className="results">
                 <div className="results__head">
                   <h2>
-                    {normalizeTopic(topic)} <span>{questions.length} questions</span>
+                    {normalizeTopic(topic)} <span>{questions.length} cards</span>
                   </h2>
                   <div className="results__actions">
-                    <button type="button" onClick={save}>
-                      Save set
+                    <button type="button" className="primary" onClick={studyQuestions}>
+                      Study this deck
+                    </button>
+                    <button type="button" onClick={() => saveSet()}>
+                      Save
                     </button>
                     <button
                       type="button"
@@ -245,9 +298,9 @@ export default function App() {
         </div>
 
         <aside className="panel panel--side">
-          <h2>Saved sets</h2>
+          <h2>Your decks</h2>
           {sets.length === 0 ? (
-            <p className="muted">Nothing saved yet. Sets you keep stay in this browser until you delete them.</p>
+            <p className="muted">Nothing saved yet. Generate a deck and study it to start the schedule.</p>
           ) : (
             <ul className="library">
               {sets.map((set) => (
@@ -255,10 +308,13 @@ export default function App() {
                   <button type="button" className="library__open" onClick={() => open(set)}>
                     <strong>{set.topic}</strong>
                     <span>
-                      {set.difficulty} · {set.questions.length} questions · {new Date(set.createdAt).toLocaleDateString()}
+                      {set.difficulty} · {set.questions.length} cards · {dueLabel(set)}
                     </span>
                   </button>
                   <div className="library__actions">
+                    <button type="button" className="primary" onClick={() => setStudying(set.id)}>
+                      Study
+                    </button>
                     <button type="button" onClick={() => download(`${slug(set.topic)}.md`, exportMarkdown(set))}>
                       Export
                     </button>
@@ -275,8 +331,8 @@ export default function App() {
 
       <footer className="foot">
         <p>
-          Model answers can be wrong. Check anything you plan to teach or publish. Sets and settings live in this browser
-          only: there is no account and no server in this project.
+          Model answers can be wrong. Check anything you plan to teach or publish. Decks, schedules and settings live in
+          this browser only: there is no account and no server in this project.
         </p>
       </footer>
     </div>
